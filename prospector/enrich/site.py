@@ -16,6 +16,9 @@ from bs4 import BeautifulSoup
 
 UA = "SoulForkProspector/1.0 (+https://soulfork.com.br; prospeccao B2B)"
 
+# respostas de site que recusou o requests: tenta de novo pelo navegador
+BLOQUEIO = {403, 503}   # 429 fica de fora: é o site pedindo para ir mais devagar
+
 # páginas onde contato e política costumam morar
 CAMINHOS_EXTRA = [
     "/contato", "/contato/", "/fale-conosco", "/fale-conosco/",
@@ -132,8 +135,11 @@ def _eh_celular(numero: str) -> bool:
 
 
 class ColetorSite:
-    def __init__(self, timeout: int = 15, respeitar_robots: bool = True, paginas_extra: int = 3):
+    def __init__(self, timeout: int = 15, respeitar_robots: bool = True, paginas_extra: int = 3,
+                 navegador_reserva: bool = True):
         self.timeout = timeout
+        self.navegador_reserva = navegador_reserva
+        self._navegador_cache: dict[str, PaginaSite | None] = {}
         self.respeitar_robots = respeitar_robots
         self.paginas_extra = paginas_extra
         self.sessao = requests.Session()
@@ -182,7 +188,7 @@ class ColetorSite:
         rp.parse(resp.text.splitlines())
         return rp
 
-    def _get(self, url: str, permitir_redirect: bool = True) -> PaginaSite:
+    def _get(self, url: str, permitir_redirect: bool = True, navegador: bool = True) -> PaginaSite:
         t0 = time.time()
         try:
             resp = self.sessao.get(
@@ -198,6 +204,8 @@ class ColetorSite:
                 except Exception:
                     pass
             html = resp.text if "html" in ctype or "xml" in ctype or not ctype else ""
+            if resp.status_code in BLOQUEIO and self.navegador_reserva and navegador:
+                return self._get_navegador(url) or PaginaSite(url, resp.url, resp.status_code, html, ms)
             return PaginaSite(url, resp.url, resp.status_code, html, ms)
         except requests.exceptions.SSLError as e:
             return PaginaSite(url, url, 0, "", int((time.time() - t0) * 1000), f"SSL: {e.__class__.__name__}")
@@ -207,6 +215,26 @@ class ColetorSite:
             return PaginaSite(url, url, 0, "", int((time.time() - t0) * 1000), "timeout de leitura")
         except requests.RequestException as e:
             return PaginaSite(url, url, 0, "", int((time.time() - t0) * 1000), f"{e.__class__.__name__}")
+
+    def _get_navegador(self, url: str) -> PaginaSite | None:
+        """Reserva: abre a página num navegador real (Scrapling) quando o site
+        recusa o requests. robots.txt já foi checado antes de chegar aqui.
+        None = Scrapling ausente ou falhou; fica o resultado do requests."""
+        try:
+            from scrapling.fetchers import StealthyFetcher
+        except ImportError:
+            return None
+        if url in self._navegador_cache:   # a política costuma ser pedida duas vezes
+            return self._navegador_cache[url]
+        t0 = time.time()
+        try:
+            p = StealthyFetcher.fetch(url, headless=True, disable_resources=True, retries=1,
+                                      timeout=self.timeout * 2000, locale="pt-BR")
+            pagina = PaginaSite(url, p.url, p.status, p.html_content, int((time.time() - t0) * 1000))
+        except Exception:
+            pagina = None
+        self._navegador_cache[url] = pagina
+        return pagina
 
     # ---------- extração ----------
 
@@ -365,6 +393,7 @@ class ColetorSite:
 
         # páginas internas relevantes
         candidatos = self._links_internos(principal)
+        reais = set(candidatos)   # caminho adivinhado não abre navegador: custa segundos e quase sempre é 404
         for caminho in CAMINHOS_EXTRA:
             alvo = coleta.base + caminho
             if alvo not in candidatos:
@@ -378,7 +407,7 @@ class ColetorSite:
                 break
             if not self._pode(alvo):
                 continue
-            pag = self._get(alvo)
+            pag = self._get(alvo, navegador=alvo in reais)
             if pag.status == 200 and pag.html:
                 chave = up.urlparse(alvo).path or "/"
                 coleta.paginas[chave] = pag
@@ -402,7 +431,7 @@ class ColetorSite:
             coleta.politica_status = melhor_status
 
         # sitemap
-        sm = self._get(coleta.base + "/sitemap.xml", permitir_redirect=True)
+        sm = self._get(coleta.base + "/sitemap.xml", permitir_redirect=True, navegador=False)
         coleta.tem_sitemap = sm.status == 200 and ("<urlset" in sm.html or "<sitemapindex" in sm.html)
 
         # ordena e-mails: institucional antes de pessoal

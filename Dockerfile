@@ -2,11 +2,14 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    FIND_DADOS=/data
+    FIND_DADOS=/data \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
+# navegador de reserva do coletor (Scrapling): Chromium + libs do sistema, legível pelo usuário find
+RUN scrapling install && chmod -R a+rX /ms-playwright
 
 COPY prospector ./prospector
 COPY nichos.json wsgi.py ./
